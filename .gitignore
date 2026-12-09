@@ -1,0 +1,28 @@
+# Android / Gradle — Fase 0, base limpia
+# No subir nunca artefactos generados ni archivos locales.
+
+*.iml
+.gradle/
+local.properties
+.idea/
+.DS_Store
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+local.properties
+*.apk
+*.aab
+*.dex
+
+# Kotlin
+.kotlin/
+
+# Archivos generados por Android Studio
+*.hprof
+
+# Claves y secretos: nunca en el repo
+*.keystore
+*.jks
+keystore.properties
+google-services.json
