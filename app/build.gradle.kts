@@ -67,6 +67,18 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    testOptions {
+        // T07: Robolectric necesita los recursos Android en los tests unitarios.
+        unitTests.isIncludeAndroidResources = true
+    }
+    lint {
+        // T11: aborta en errores; la baseline se genera en la primera
+        // ejecución de lint en CI (lint-baseline.xml aún no existe).
+        abortOnError = true
+        checkRelease = true
+        warningsAsErrors = false
+        baseline = file("lint-baseline.xml")
+    }
     packaging {
         resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/*.kotlin_module")
     }
@@ -97,4 +109,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.mockk)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.truth)
 }

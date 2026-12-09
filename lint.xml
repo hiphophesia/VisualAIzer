@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fase 1 / T11: configuración de lint para VisualAIzer.
+     Política:
+       - NewApi: error (no publicar código que llame a APIs por encima
+         de minSdk 26 sin guarda).
+       - UnusedResources: aviso en la primera pasada; error cuando se
+         genere la baseline y se limpie el proyecto.
+       - HardcodedText: aviso, NO error: hoy todos los textos están
+         hardcodeados; convertirlo en error bloquearía la CI hasta la
+         Fase 3 (strings.xml).
+       - MissingTranslation: ignorado mientras no haya strings.xml.
+       - GradleDependency: aviso (avisa de versiones desactualizadas
+         sin bloquear; las actualizaciones se hacen solo con CI).
+     Baseline: en la primera ejecución de lint en CI se genera
+     lint-baseline.xml con los avisos existentes y se commitea; a partir
+     de ahí, solo los avisos NUEVOS fallan. No inventar una baseline a mano.
+-->
+<lint>
+    <issue id="NewApi" severity="error" />
+    <issue id="UnusedResources" severity="warning" />
+    <issue id="HardcodedText" severity="warning" />
+    <issue id="MissingTranslation" severity="ignore" />
+    <issue id="GradleDependency" severity="warning" />
+    <issue id="ObsoleteSdkInt" severity="warning" />
+    <issue id="IconMissingDensityFolder" severity="warning" />
+</lint>
