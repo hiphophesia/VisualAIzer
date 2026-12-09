@@ -17,7 +17,10 @@
         android:allowBackup="true"
         android:icon="@drawable/ic_launcher"
         android:label="VisualizerStudio"
-        android:largeHeap="true"
+        <!-- C4: sin largeHeap. Enmascaraba la fuga del bitmap de fondo
+             (ahora reciclado en StudioViewModel) y perjudica al resto del
+             sistema; el heap normal es suficiente con los bitmaps muestreados
+             a 1920 px y reciclados al sustituirlos. -->
         android:supportsRtl="true"
         android:theme="@style/Theme.VisualizerStudio">
         <activity

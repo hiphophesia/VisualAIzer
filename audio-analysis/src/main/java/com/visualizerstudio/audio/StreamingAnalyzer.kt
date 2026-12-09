@@ -24,6 +24,20 @@ class StreamingAnalyzer(
     val hop: Int = 512,
     val bandCount: Int = 128,
 ) {
+    init {
+        // H-08 (T12): sin estas guardas, hop=0 cuelga push() en un bucle infinito
+        // (filled nunca avanza y remaining nunca disminuye), hop>fftSize rompe
+        // System.arraycopy y hop negativo hace crecer filled sin control.
+        // Se validan aquí, antes de construir FFT/LogBandMapper, para fallar
+        // rápido con un mensaje claro en lugar de colgar o lanzar tarde.
+        require(sampleRate > 0) { "sampleRate debe ser > 0: $sampleRate" }
+        require(fftSize >= 2 && (fftSize and (fftSize - 1)) == 0) {
+            "fftSize debe ser potencia de 2 (>= 2): $fftSize"
+        }
+        require(hop in 1..fftSize) { "hop debe cumplir 1 <= hop <= fftSize ($fftSize): $hop" }
+        require(bandCount > 0) { "bandCount debe ser > 0: $bandCount" }
+    }
+
     private val fft = FFT(fftSize)
     private val window = FFT.hann(fftSize)
     private val mapper = LogBandMapper(fftSize, sampleRate, bandCount)

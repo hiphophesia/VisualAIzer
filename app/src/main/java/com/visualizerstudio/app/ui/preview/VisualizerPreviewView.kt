@@ -126,8 +126,13 @@ class VisualizerGlView(
     @Volatile var aux: SceneAux = SceneAux()
     @Volatile var drawFreeformMode: Boolean = false
 
-    private var pendingBgBitmap: Bitmap? = null
-    private var bgBitmapDirty = false
+    // C4: la vista NO es propietaria de este bitmap (lo es StudioViewModel,
+    // que lo recicla al sustituirlo). Aquí solo se guarda la referencia hasta
+    // que el hilo GL la sube a textura; nunca se recicla desde esta clase,
+    // porque el ViewModel puede seguir usándolo (p. ej. reanalyzeBackground)
+    // y un doble recycle / uso tras recycle tumbaría el hilo GL.
+    @Volatile private var pendingBgBitmap: Bitmap? = null
+    @Volatile private var bgBitmapDirty = false
     private var renderW = 540
     private var renderH = 960
     private var lastRatio = -1f
@@ -159,7 +164,17 @@ class VisualizerGlView(
                 val proj = project
                 if (bgBitmapDirty) {
                     bgBitmapDirty = false
-                    sc.setBackgroundImage(pendingBgBitmap)
+                    // Consumir en el hilo GL y soltar la referencia: la subida
+                    // a textura copia los píxeles, no hace falta retenerla.
+                    val pending = pendingBgBitmap
+                    pendingBgBitmap = null
+                    if (pending == null || !pending.isRecycled) {
+                        sc.setBackgroundImage(pending)
+                    }
+                    // Si el ViewModel ya recicló este bitmap (C4) antes de
+                    // que el hilo GL lo consumiera, se descarta sin subirlo:
+                    // la textura anterior se conserva hasta que llegue el
+                    // bitmap nuevo; subir un bitmap reciclado lanzaría.
                 }
                 val vSrc = if (proj.background.type == BackgroundType.VIDEO) {
                     videoSource.setVideoUri(proj.background.uri)
@@ -197,8 +212,11 @@ class VisualizerGlView(
         this.drawFreeformMode = drawMode
         videoSource.setPlaying(isPlaying)
 
-        if (bgBitmap !== pendingBgBitmap) {
-            pendingBgBitmap = bgBitmap
+        // Un bitmap reciclado nunca se entrega al hilo GL: el ViewModel lo
+        // recicla al sustituirlo (C4) y la subida a textura lo rechazaría.
+        val bitmap = if (bgBitmap?.isRecycled == true) null else bgBitmap
+        if (bitmap !== pendingBgBitmap) {
+            pendingBgBitmap = bitmap
             bgBitmapDirty = true
         }
 
@@ -264,6 +282,10 @@ class VisualizerGlView(
 
     fun releaseGl() {
         queueEvent {
+            // C4: soltar en el hilo GL la referencia pendiente, sin reciclar:
+            // el bitmap sigue siendo propiedad del ViewModel.
+            pendingBgBitmap = null
+            bgBitmapDirty = false
             videoSource.releaseOnGlThread()
             scene?.release()
             scene = null

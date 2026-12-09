@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.visualizerstudio.app.player.AudioPlaybackController
@@ -185,6 +186,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setBackgroundNone(color: Int = _state.value.project.background.solidColor) {
         visionJob?.cancel()
+        recycleBgBitmap(_state.value.bgBitmap)
         _state.value = _state.value.copy(
             bgBitmap = null,
             smartResult = null,
@@ -206,6 +208,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             updateProject { p ->
                 p.copy(background = p.background.copy(type = BackgroundType.IMAGE, uri = uri.toString()))
             }
+            // C4: reciclar el bitmap anterior una vez decodificado el nuevo
+            // (y antes de publicarlo). La vista previa descarta bitmaps
+            // reciclados sin subirlos (ver VisualizerGlView), así que no hay
+            // subida de un bitmap reciclado aunque un frame se cruce.
+            recycleBgBitmap(_state.value.bgBitmap, keep = bmp)
             _state.value = _state.value.copy(bgBitmap = bmp)
             val res = SmartBackgroundAnalyzer.analyzeImage(ctx, bmp)
             _state.value = _state.value.copy(
@@ -219,6 +226,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     fun loadBackgroundVideo(uri: Uri) {
         persistUriPermission(uri)
         visionJob?.cancel()
+        // C4: el vídeo sustituye a la imagen de fondo; reciclar su bitmap.
+        recycleBgBitmap(_state.value.bgBitmap)
         _state.value = _state.value.copy(bgBitmap = null, visionAnalyzing = true)
         updateProject { p ->
             p.copy(background = p.background.copy(type = BackgroundType.VIDEO, uri = uri.toString()))
@@ -328,8 +337,22 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadParticleImage(layerId: String, uri: Uri) {
         persistUriPermission(uri)
+        // C2: comprobar el tipo como hace loadLogoImage, en vez de un cast
+        // directo. El id puede estar obsoleto (la capa se eliminó o duplicó
+        // mientras el selector estaba abierto y MainActivity
+        // .pendingParticleLayerId quedó desfasado) y apuntar a una
+        // SpectrumLayer/LogoLayer: antes eso lanzaba ClassCastException y
+        // disparaba el manejador global de crashes.
+        val layer = _state.value.project.layer(layerId)
+        if (layer !is ParticleLayer) {
+            Log.w("StudioViewModel", "loadParticleImage ignorado: la capa $layerId no es ParticleLayer (es ${layer?.javaClass?.simpleName ?: "inexistente"})")
+            _state.value = _state.value.copy(
+                statusBanner = "No se pudo asignar la imagen: la capa de partículas ya no existe o cambió de tipo",
+            )
+            return
+        }
         updateProject { p ->
-            p.updateLayer(layerId) { (it as ParticleLayer).copy(imageUri = uri.toString()) }
+            p.updateLayer(layerId) { if (it is ParticleLayer) it.copy(imageUri = uri.toString()) else it }
         }
     }
 
@@ -511,7 +534,25 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun sanitizeName(s: String) = s.replace(Regex("[^A-Za-z0-9_-]"), "_").take(32)
 
+    /**
+     * C4: recicla un bitmap de fondo que deja de usarse. El ViewModel es el
+     * único propietario de `bgBitmap`: la vista previa solo lo sube a textura
+     * GL (copia los píxeles en `BackgroundRenderer.setImage`) y nunca lo
+     * recicla. `keep` evita reciclar el bitmap que se acaba de publicar
+     * cuando es el mismo objeto que el anterior.
+     */
+    private fun recycleBgBitmap(bitmap: Bitmap?, keep: Bitmap? = null) {
+        if (bitmap == null || bitmap === keep || bitmap.isRecycled) return
+        try {
+            bitmap.recycle()
+        } catch (_: Exception) {
+            // Reciclar no debe tumbar nunca la UI; el GC lo recogerá igual.
+        }
+    }
+
     override fun onCleared() {
+        // C4: liberar el bitmap de fondo al destruir el ViewModel.
+        recycleBgBitmap(_state.value.bgBitmap)
         playback.release()
         super.onCleared()
     }

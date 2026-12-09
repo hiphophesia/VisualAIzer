@@ -141,3 +141,58 @@ class BeatDetectionTest {
         assertTrue(a.energy.all { e -> e.all { it in 0f..1f } })
     }
 }
+
+/**
+ * Validación de parámetros de [StreamingAnalyzer] (H-08/T12): sin estas
+ * guardas, hop=0 cuelga push() en un bucle infinito. Todos los casos
+ * inválidos deben fallar rápido en el constructor con IllegalArgumentException.
+ */
+class StreamingAnalyzerValidationTest {
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsHopZero() { StreamingAnalyzer(44100, fftSize = 2048, hop = 0) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsNegativeHop() { StreamingAnalyzer(44100, fftSize = 2048, hop = -512) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsHopGreaterThanFftSize() { StreamingAnalyzer(44100, fftSize = 2048, hop = 2049) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsNonPowerOfTwoFftSize() { StreamingAnalyzer(44100, fftSize = 1000) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsFftSizeOne() { StreamingAnalyzer(44100, fftSize = 1) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsZeroSampleRate() { StreamingAnalyzer(0) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsNegativeSampleRate() { StreamingAnalyzer(-44100) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsZeroBandCount() { StreamingAnalyzer(44100, bandCount = 0) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsNegativeBandCount() { StreamingAnalyzer(44100, bandCount = -1) }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun analyzeSamplesRejectsNonPowerOfTwoFftSize() {
+        AudioAnalyzer.analyzeSamples(FloatArray(1024), 44100, fftSize = 1000)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun analyzeSamplesRejectsNonPositiveSampleRate() {
+        AudioAnalyzer.analyzeSamples(FloatArray(1024), 0)
+    }
+
+    @Test
+    fun acceptsDefaultValidParameters() {
+        // Control positivo: los valores por defecto (44100/2048/512/128) y los
+        // límites hop=1 y hop=fftSize deben seguir funcionando.
+        val a = StreamingAnalyzer(44100).apply { push(FloatArray(4096)) }.finish()
+        assertTrue(a.frameCount > 0)
+        StreamingAnalyzer(44100, fftSize = 2048, hop = 1).apply { push(FloatArray(4096)) }.finish()
+        StreamingAnalyzer(44100, fftSize = 2048, hop = 2048).apply { push(FloatArray(4096)) }.finish()
+    }
+}

@@ -4,6 +4,24 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Firma de release (C1): NUNCA con el keystore debug (su clave es pública).
+// Se lee solo de keystore.properties en la raíz del proyecto, un fichero LOCAL
+// que no se commitea (ver README.md y .gitignore). Sin ese fichero, la release
+// se construye SIN firmar: hay que firmarla aparte (o crear el fichero).
+// No hay ninguna contraseña escrita en este fichero ni en el repo.
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = java.util.Properties().also { props ->
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { props.load(it) }
+    }
+}
+val hasReleaseKeystore = keystorePropertiesFile.exists() &&
+    !keystoreProperties.getProperty("storeFile").isNullOrBlank() &&
+    !keystoreProperties.getProperty("storePassword").isNullOrBlank() &&
+    !keystoreProperties.getProperty("keyAlias").isNullOrBlank() &&
+    !keystoreProperties.getProperty("keyPassword").isNullOrBlank() &&
+    file(keystoreProperties.getProperty("storeFile")).exists()
+
 android {
     namespace = "com.visualizerstudio.app"
     compileSdk = 35
@@ -16,16 +34,31 @@ android {
         versionName = "1.0.0"
     }
 
+    if (hasReleaseKeystore) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         debug {
             // La APK debug se firma automáticamente con el keystore debug de Android.
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Para pruebas: firmar release con la clave debug (sustituir por una clave propia en producción).
-            signingConfig = signingConfigs.getByName("debug")
+            // Solo se firma si existe keystore.properties local con un keystore
+            // de release propio; sin él la APK sale sin firmar (ver README.md).
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
     compileOptions {

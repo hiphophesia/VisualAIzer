@@ -10,6 +10,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import com.visualizerstudio.audio.AudioAnalysis
@@ -41,18 +42,117 @@ data class ExportProgress(
 )
 
 /**
+ * Límite de muestras retenidas en [MuxerCoordinator] antes de que el muxer
+ * arranque (T50/A2). El audio registra su pista en los primeros frames en el
+ * caso normal, así que 256 muestras de vídeo (~8,5 s a 30 fps, ~4,3 s a 60 fps)
+ * es un margen amplio; superarlo significa que el audio va muy retrasado o ha
+ * fallado, y seguir reteniendo crecería sin cota hasta OOM en vídeos largos.
+ * El límite de bytes (32 MiB) cubre además el caso de muestras grandes
+ * (4K / bitrate alto). Al superarse cualquiera de los dos, [writeSample] falla
+ * explícitamente en vez de seguir acumulando.
+ */
+internal const val MAX_PENDING_SAMPLES = 256
+internal const val MAX_PENDING_BYTES = 32L * 1024L * 1024L // 32 MiB
+
+/**
+ * Tiempo máximo total (wall-clock) de un drenaje EOS, en vídeo y en audio,
+ * incluida la ruta del audio demo (T51/A3). 15 s es el tope pedido; un encoder
+ * sano emite EOS mucho antes. Superarlo aborta la exportación con error en
+ * vez de dejar el servicio colgado.
+ */
+internal const val EOS_DRAIN_TIMEOUT_MS = 15_000L
+
+/**
+ * Contabilidad pura (sin Android) del buffer de muestras pendientes del
+ * muxer. Sin sincronización propia: debe usarse bajo el lock de
+ * [MuxerCoordinator] (o desde un solo hilo). [checkAndAdd] lanza
+ * [IllegalStateException] antes de reservar la copia, para que el fallo por
+ * límite no reserve a su vez memoria.
+ */
+internal class PendingSampleBuffer(
+    private val maxSamples: Int = MAX_PENDING_SAMPLES,
+    private val maxBytes: Long = MAX_PENDING_BYTES,
+) {
+    var sampleCount: Int = 0
+        private set
+    var totalBytes: Long = 0L
+        private set
+
+    fun checkAndAdd(sizeBytes: Int) {
+        require(sizeBytes >= 0) { "Tamaño de muestra negativo: $sizeBytes" }
+        if (sampleCount + 1 > maxSamples) {
+            throw IllegalStateException(
+                "Muxer sin arrancar con $sampleCount muestras pendientes " +
+                    "(límite $maxSamples): la pista de audio no llegó a registrarse; " +
+                    "abortando para no crecer sin cota en memoria (T50/A2)"
+            )
+        }
+        if (totalBytes + sizeBytes > maxBytes) {
+            throw IllegalStateException(
+                "Muxer sin arrancar con $totalBytes bytes pendientes " +
+                    "(límite $maxBytes bytes): la pista de audio no llegó a registrarse; " +
+                    "abortando para no crecer sin cota en memoria (T50/A2)"
+            )
+        }
+        sampleCount++
+        totalBytes += sizeBytes
+    }
+
+    fun clear() {
+        sampleCount = 0
+        totalBytes = 0L
+    }
+}
+
+/**
+ * Plazo wall-clock para un drenaje EOS (T51/A3), medido con un reloj
+ * monótono ([SystemClock.elapsedRealtime]), nunca contando reintentos: el
+ * número de reintentos no acota el tiempo si cada `dequeueOutputBuffer`
+ * espera. El reloj es inyectable para poder probar el plazo en JVM puro.
+ */
+internal class DrainDeadline(
+    private val timeoutMs: Long = EOS_DRAIN_TIMEOUT_MS,
+    private val nowMs: () -> Long = { SystemClock.elapsedRealtime() },
+) {
+    private val deadlineMs: Long = nowMs() + timeoutMs
+
+    fun isExpired(): Boolean = nowMs() >= deadlineMs
+
+    fun remainingMs(): Long = (deadlineMs - nowMs()).coerceAtLeast(0L)
+}
+
+/**
  * Coordinador thread-safe de [MediaMuxer]: espera a que todas las pistas activas
  * hayan recibido `INFO_OUTPUT_FORMAT_CHANGED` antes de arrancar el muxer,
  * reteniendo en memoria cualquier paquete temprano.
+ *
+ * Es `internal` (no `private`) para que los tests unitarios puedan referirse
+ * a sus límites ([MAX_PENDING_SAMPLES]/[MAX_PENDING_BYTES]) y a la política
+ * de pendientes ([PendingSampleBuffer]); instanciarlo sigue exigiendo un
+ * [MediaMuxer] real, así que eso solo se puede probar instrumentado.
  */
-private class MuxerCoordinator(outputPath: String, private val expectedTracks: Int) {
+internal class MuxerCoordinator(outputPath: String, private val expectedTracks: Int) {
     private val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
     private val lock = Object()
     private var started = false
+    private var released = false
     private var addedTracks = 0
     private val pending = ArrayList<Triple<Int, ByteBuffer, MediaCodec.BufferInfo>>()
+    private val pendingBuffer = PendingSampleBuffer()
     private val trackIds = HashMap<String, Int>()
     private val startLatch = CountDownLatch(1)
+
+    /** Número de muestras retenidas pendientes de arrancar el muxer. */
+    val pendingSampleCount: Int
+        get() = synchronized(lock) { pendingBuffer.sampleCount }
+
+    /** Bytes retenidos pendientes de arrancar el muxer. */
+    val pendingBytes: Long
+        get() = synchronized(lock) { pendingBuffer.totalBytes }
+
+    /** `true` solo si `muxer.start()` llegó a ejecutarse con éxito. */
+    val isStarted: Boolean
+        get() = synchronized(lock) { started }
 
     fun registerTrack(key: String, format: MediaFormat): Int {
         synchronized(lock) {
@@ -62,11 +162,15 @@ private class MuxerCoordinator(outputPath: String, private val expectedTracks: I
             if (addedTracks >= expectedTracks && !started) {
                 muxer.start()
                 started = true
-                for ((tid, buf, info) in pending) {
-                    muxer.writeSampleData(tid, buf, info)
+                try {
+                    for ((tid, buf, info) in pending) {
+                        muxer.writeSampleData(tid, buf, info)
+                    }
+                } finally {
+                    pending.clear()
+                    pendingBuffer.clear()
+                    startLatch.countDown()
                 }
-                pending.clear()
-                startLatch.countDown()
             }
             return id
         }
@@ -79,6 +183,9 @@ private class MuxerCoordinator(outputPath: String, private val expectedTracks: I
                 set(0, info.size, info.presentationTimeUs, info.flags)
             }
             if (!started) {
+                // A2: comprobar el límite ANTES de reservar la copia; si el
+                // audio no llega, fallar explícitamente en vez de acumular.
+                pendingBuffer.checkAndAdd(info.size)
                 val copy = ByteBuffer.allocateDirect(info.size)
                 data.position(info.offset)
                 data.limit(info.offset + info.size)
@@ -96,8 +203,19 @@ private class MuxerCoordinator(outputPath: String, private val expectedTracks: I
     fun awaitStarted(timeoutMs: Long = 10_000L): Boolean =
         startLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
 
+    /**
+     * Libera el muxer. Nunca llama a `stop()` si el muxer no llegó a
+     * arrancar (A1: `stop()` sobre un muxer no arrancado lanza
+     * `IllegalStateException`); en ese caso solo hace `release()`.
+     * Es idempotente. Los errores de limpieza se tragan a propósito, por lo
+     * que esta función NUNCA debe usarse como señal de éxito: quien exporta
+     * debe validar [awaitStarted] (o [isStarted]) ANTES de llamar aquí, y
+     * propagar el fallo si el muxer no arrancó.
+     */
     fun finishAndRelease() {
         synchronized(lock) {
+            if (released) return
+            released = true
             try {
                 if (started) muxer.stop()
             } catch (_: Exception) {}
@@ -193,17 +311,26 @@ object OfflineExporter {
             val vInfo = MediaCodec.BufferInfo()
             var videoTrackId = -1
 
-            var eosRetries = 0
             fun drainVideoEncoder(endOfStream: Boolean) {
                 if (endOfStream) videoEncoder!!.signalEndOfInputStream()
+                // A3: plazo wall-clock total (15 s), no conteo de reintentos.
+                // Nota: el timeout de dequeueOutputBuffer está en microsegundos,
+                // así que 10_000 son solo 10 ms por llamada; lo que acota el
+                // tiempo total es el deadline, no el número de reintentos.
+                val eosDeadline = if (endOfStream) DrainDeadline(EOS_DRAIN_TIMEOUT_MS) else null
                 while (true) {
                     val idx = videoEncoder!!.dequeueOutputBuffer(vInfo, if (endOfStream) 10_000 else 0)
                     if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                        if (!endOfStream || ++eosRetries > 500) break
+                        if (!endOfStream) break
+                        if (eosDeadline!!.isExpired()) {
+                            throw IllegalStateException(
+                                "Tiempo agotado (${EOS_DRAIN_TIMEOUT_MS}ms) esperando el fin " +
+                                    "de stream del encoder de vídeo; el MP4 quedaría incompleto (A3)"
+                            )
+                        }
                     } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         videoTrackId = muxer.registerTrack("video", videoEncoder.outputFormat)
                     } else if (idx >= 0) {
-                        eosRetries = 0
                         val buf = videoEncoder.getOutputBuffer(idx)
                         if (buf != null && videoTrackId >= 0) {
                             muxer.writeSample(videoTrackId, buf, vInfo)
@@ -264,7 +391,19 @@ object OfflineExporter {
             audioError?.let { throw it }
 
             drainVideoEncoder(true)
-            muxer.awaitStarted(5_000)
+            // A1: si el muxer nunca arrancó (p. ej. el audio falló antes de
+            // registrar su pista), el tmp es un MP4 inválido/vacío: NO se
+            // guarda en MediaStore ni se devuelve como éxito. Se borra el
+            // temporal y se propaga el error; finishAndRelease() del finally
+            // solo libera, sin ocultar este fallo.
+            if (!muxer.awaitStarted(5_000)) {
+                tmpFile.delete()
+                throw IllegalStateException(
+                    "La exportación no produjo un MP4 válido: el muxer nunca arrancó " +
+                        "(falta al menos una pista; normalmente el audio no llegó a " +
+                        "registrarse). Revisa el error de audio previo si lo hubo (A1)"
+                )
+            }
         } finally {
             try { videoBg?.release() } catch (_: Exception) {}
             try { scene?.release() } catch (_: Exception) {}
@@ -325,15 +464,22 @@ object OfflineExporter {
         var writtenFrames = 0L
 
         fun drainAac(eos: Boolean) {
-            var retries = 0
+            // A3: plazo wall-clock total (15 s); el timeout por llamada es
+            // 5_000 µs = 5 ms, lo que acota es el deadline.
+            val eosDeadline = if (eos) DrainDeadline(EOS_DRAIN_TIMEOUT_MS) else null
             while (true) {
                 val idx = aac.dequeueOutputBuffer(outInfo, if (eos) 5_000 else 0)
                 if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (!eos || ++retries > 400) break
+                    if (!eos) break
+                    if (eosDeadline!!.isExpired()) {
+                        throw IllegalStateException(
+                            "Tiempo agotado (${EOS_DRAIN_TIMEOUT_MS}ms) esperando el fin " +
+                                "de stream del encoder AAC; el MP4 quedaría incompleto (A3)"
+                        )
+                    }
                 } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     trackId = muxer.registerTrack("audio", aac.outputFormat)
                 } else if (idx >= 0) {
-                    retries = 0
                     val ob = aac.getOutputBuffer(idx)
                     if (ob != null && trackId >= 0) {
                         muxer.writeSample(trackId, ob, outInfo)
@@ -416,9 +562,21 @@ object OfflineExporter {
         var trackId = -1
 
         fun drain(eos: Boolean) {
+            // A3: esta ruta (audio demo) antes no tenía límite en EOS: si el
+            // encoder nunca emitía EOS, el bucle era infinito. Mismo plazo
+            // wall-clock total de 15 s que en vídeo y en AAC con audio real.
+            val eosDeadline = if (eos) DrainDeadline(EOS_DRAIN_TIMEOUT_MS) else null
             while (true) {
                 val idx = aac.dequeueOutputBuffer(info, if (eos) 5_000 else 0)
-                if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) { if (!eos) break }
+                if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (!eos) break
+                    if (eosDeadline!!.isExpired()) {
+                        throw IllegalStateException(
+                            "Tiempo agotado (${EOS_DRAIN_TIMEOUT_MS}ms) esperando el fin " +
+                                "de stream del encoder AAC (audio demo); el MP4 quedaría incompleto (A3)"
+                        )
+                    }
+                }
                 else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) { trackId = muxer.registerTrack("audio", aac.outputFormat) }
                 else if (idx >= 0) {
                     val ob = aac.getOutputBuffer(idx)

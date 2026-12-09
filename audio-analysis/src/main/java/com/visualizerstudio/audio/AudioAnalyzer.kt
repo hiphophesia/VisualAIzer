@@ -62,6 +62,14 @@ object AudioAnalyzer {
      */
     val demo: AudioAnalysis by lazy { analyzeSamples(DemoSignal.generate(44100, 16.0), 44100) }
 
+    /**
+     * Analiza las muestras PCM mono dadas y devuelve el análisis completo.
+     * @throws IllegalArgumentException si los parámetros no son válidos: se
+     * exige `sampleRate > 0` y `fftSize` potencia de 2 (>= 2); la validación
+     * vive en el constructor de [StreamingAnalyzer] (H-08/T12), así que los
+     * valores por defecto (44100 Hz, fftSize 2048, hop 512, bandCount 128)
+     * siguen funcionando igual que antes.
+     */
     fun analyzeSamples(samples: FloatArray, sampleRate: Int, fftSize: Int = 2048): AudioAnalysis =
         StreamingAnalyzer(sampleRate, fftSize).apply { push(samples) }.finish()
 }
